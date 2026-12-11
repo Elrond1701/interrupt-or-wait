@@ -179,3 +179,27 @@ def test_pieces_file_validation(tmp_path):
         TaskPieces.model_validate({"pieces": [{"id": "p0", "text": "a", "release": {"after_step": 1, "after_first_edit": True}}]})
     with pytest.raises(ValueError):
         TaskPieces.model_validate({"pieces": [{"id": "p0", "text": "a"}, {"id": "p1", "text": "b"}]}).check_for("interrupt")
+
+
+def test_snapshot_keeps_binary_contents_so_the_tree_can_be_rebuilt(tmp_path, monkeypatch):
+    from harness import snapshots
+
+    repo = toy.make_repo(tmp_path / "repo")
+    payload = bytes(range(256)) * 4
+    (repo / "blob.bin").write_bytes(payload)
+    (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    snap = Snapshotter(LocalEnvironment(cwd=str(repo))).take(1)
+    assert snap["binary_omitted"] is False and "GIT binary patch" in snap["diff"]
+
+    # Replaying the snapshot on a clean checkout of the base reproduces the working tree byte for byte.
+    copy = tmp_path / "copy"
+    subprocess.run(["git", "clone", "-q", str(repo), str(copy)], check=True)
+    (tmp_path / "step1.diff").write_text(snap["diff"])
+    subprocess.run(["git", "apply", str(tmp_path / "step1.diff")], cwd=copy, check=True)
+    assert (copy / "blob.bin").read_bytes() == payload
+    assert (copy / "calc.py").read_text() == (repo / "calc.py").read_text()
+
+    monkeypatch.setattr(snapshots, "MAX_SNAPSHOT_CHARS", 100)  # too big: retaken without binary contents
+    small = Snapshotter(LocalEnvironment(cwd=str(repo))).take(2)
+    assert small["binary_omitted"] is True and "GIT binary patch" not in small["diff"]
+    assert "Binary files" in small["diff"] and "+    return a + b" in small["diff"]

@@ -9,7 +9,8 @@ the agent only sees what has been delivered.
     uv run python -m harness.swebench --condition wait --instances django__django-12983
     uv run python -m harness.swebench --condition interrupt --all --workers 2
 
-Needs a running Docker daemon and the model's API key (ANTHROPIC_API_KEY for the default Sonnet 4.5).
+Needs Docker (or Podman: set MSWEA_DOCKER_EXECUTABLE=podman) and the model's API key: put ANTHROPIC_API_KEY (default model: Claude Sonnet 5.5)
+in .env at the repo root. That file is git-ignored; a key already set in the environment takes precedence.
 """
 
 import os
@@ -18,16 +19,22 @@ os.environ.setdefault("MSWEA_SILENT_STARTUP", "1")
 
 import argparse
 import concurrent.futures
+import functools
+import hashlib
+import importlib.metadata
 import json
 import platform
 import re
 import shlex
+import socket
 import subprocess
 import time
 import traceback
+import urllib.parse
 from collections import Counter
 from pathlib import Path
 
+import dotenv
 import yaml
 
 from minisweagent.environments import get_environment
@@ -42,10 +49,41 @@ DATASET_DIR = ROOT / "swe_lite_dialogues/split_pilot/benchmark_output/basic_v34"
 SCORER = ROOT / "swe_lite_dialogues/split_pilot/evaluate_benchmark.py"
 CONFIG = Path(__file__).resolve().parent / "config/interactive_swebench.yaml"
 OUTPUT = ROOT / "runs/swebench"
+KEYS_FILE = ROOT / ".env"
+"""Project-only API keys (git-ignored, mode 600)."""
+MODEL_PRICES = Path(__file__).resolve().parent / "config/model_prices.json"
+"""litellm prices for deployments litellm cannot price by name (cost tracking and the batch budget need a price)."""
 SCORER_CONDITION = {"upfront": "full", "interrupt": "interrupt", "wait": "wait"}
 """evaluate_benchmark.py calls the upfront condition `full`."""
 EMULATE_AMD64 = platform.machine().lower() in ("arm64", "aarch64")
 """SWE-bench images are x86_64 only; on Apple Silicon they run under emulation."""
+
+
+def load_keys(path: Path = KEYS_FILE) -> None:
+    """Copy keys from the project's .env into this process. Blank entries are skipped; the environment wins."""
+    if path.exists():
+        for name, value in dotenv.dotenv_values(path).items():
+            if value and name not in os.environ:
+                os.environ[name] = value
+
+
+REQUIRED_KEYS = {
+    "anthropic/": ("ANTHROPIC_API_KEY",),
+    # Claude on Microsoft Foundry. The model is azure_ai/<deployment name>; litellm routes it to Claude only when the
+    # name contains "claude", and prices it (for the cost cap) when the name is a known model such as claude-sonnet-5-5.
+    "azure_ai/": ("AZURE_AI_API_BASE", "AZURE_AI_API_KEY"),
+    # Other models on the same Foundry resource through its OpenAI-compatible endpoint (.../openai/v1), e.g.
+    # openai/DeepSeek-V4.1-Flash-1017. OPENAI_API_BASE is required so the key never goes to api.openai.com.
+    "openai/": ("OPENAI_API_BASE", "OPENAI_API_KEY"),
+}
+
+
+def missing_keys(model_name: str) -> list[str]:
+    """Settings the model's provider needs that are not in the environment (after load_keys)."""
+    for prefix, names in REQUIRED_KEYS.items():
+        if model_name.startswith(prefix):
+            return [name for name in names if not os.environ.get(name)]
+    return []
 
 
 def load_records(dataset_dir: Path = DATASET_DIR) -> dict[str, dict]:
@@ -84,28 +122,71 @@ def to_pieces(record: dict, condition: str, interrupt_gap: int = 5) -> TaskPiece
     return task
 
 
+INTERLEAVED_THINKING = {"anthropic-beta": "interleaved-thinking-2025-05-14"}
+
+
 def load_config(path: Path = CONFIG, *, model_name: str | None = None, step_limit: int | None = None,
-                cost_limit: float | None = None) -> dict:
+                cost_limit: float | None = None, effort: str | None = None,
+                interleaved_thinking: bool = False) -> dict:
     config = yaml.safe_load(Path(path).read_text())
+    config["model"].setdefault("litellm_model_registry", str(MODEL_PRICES))
     if model_name:
         config["model"]["model_name"] = model_name
+    if effort:
+        config["model"].setdefault("model_kwargs", {})["reasoning_effort"] = effort
+    if interleaved_thinking:
+        # Claude models with a fixed thinking budget (e.g. Haiku 4.5) otherwise think only when a user message starts a
+        # turn, not between tool calls; adaptive-thinking models (Sonnet 5.5) interleave without it.
+        config["model"].setdefault("model_kwargs", {})["extra_headers"] = dict(INTERLEAVED_THINKING)
     if step_limit is not None:
         config["agent"]["step_limit"] = step_limit
     if cost_limit is not None:
         config["agent"]["cost_limit"] = cost_limit
+    env = config["environment"]
+    # Same default as mini-swe-agent's DockerEnvironment, so MSWEA_DOCKER_EXECUTABLE=podman switches both
+    # the pull below and the agent's container.
+    env.setdefault("executable", os.getenv("MSWEA_DOCKER_EXECUTABLE", "docker"))
     if EMULATE_AMD64:
-        env = config["environment"]
         env["run_args"] = [*env.get("run_args", ["--rm"]), "--platform", "linux/amd64"]
     return config
 
 
-def pull_image(image: str, executable: str = "docker", timeout: int = 3600) -> None:
-    """Pull before starting: `docker run`'s implicit pull is cut off by the environment's 120 s timeout."""
-    if subprocess.run([executable, "image", "inspect", image], capture_output=True).returncode == 0:
-        return
+def run_label(config: dict) -> str:
+    """Model name plus reasoning effort (e.g. anthropic/claude-sonnet-5-5_effort-medium) and `_interleaved` when the
+    interleaved-thinking header is sent. Names the output folder and the scorer's model label, so runs with different
+    thinking settings never mix."""
+    kwargs = config["model"].get("model_kwargs") or {}
+    effort = kwargs.get("reasoning_effort")
+    interleaved = (kwargs.get("extra_headers") or {}) == INTERLEAVED_THINKING
+    return config["model"]["model_name"] + (f"_effort-{effort}" if effort else "") + ("_interleaved" if interleaved else "")
+
+
+RATE_LIMITED = ("toomanyrequests", "429", "rate limit")
+
+
+def pull_image(image: str, executable: str = "docker", timeout: int = 3600, retry_seconds: float = 120,
+               max_wait: float = 75 * 60, other_attempts: int = 3) -> None:
+    """Pull before starting: `docker run`'s implicit pull is cut off by the environment's 120 s timeout.
+
+    Docker Hub allows 100 anonymous pulls per rolling hour per address, shared by every machine behind it (all the
+    Slurm nodes), so pulls fail in bursts. A rate-limited pull is retried every `retry_seconds` until `max_wait` has
+    passed; any other failure is tried `other_attempts` times. The last error includes the CLI's own message.
+    """
     platform_args = ["--platform", "linux/amd64"] if EMULATE_AMD64 else []
-    subprocess.run([executable, "pull", *platform_args, image], check=True, capture_output=True, text=True,
-                   timeout=timeout)
+    deadline, attempts = time.monotonic() + max_wait, 0
+    while True:
+        if subprocess.run([executable, "image", "inspect", image], capture_output=True).returncode == 0:
+            return  # already here, or another run of the same task pulled it meanwhile
+        done = subprocess.run([executable, "pull", *platform_args, image], capture_output=True, text=True,
+                              timeout=timeout)
+        if done.returncode == 0:
+            return
+        attempts += 1
+        message = (done.stderr or done.stdout or "").strip()
+        limited = any(marker in message.lower() for marker in RATE_LIMITED)
+        if (limited and time.monotonic() + retry_seconds > deadline) or (not limited and attempts >= other_attempts):
+            raise RuntimeError(f"{executable} pull {image} failed after {attempts} attempts: {message[-300:]}")
+        time.sleep(retry_seconds)
 
 
 def docker_env(record: dict, config: dict):
@@ -115,21 +196,82 @@ def docker_env(record: dict, config: dict):
     return get_environment(env_config)
 
 
+@functools.lru_cache(maxsize=None)
+def process_manifest(dataset_dir: Path = DATASET_DIR) -> dict:
+    """What every run of this process shares: harness code version, package versions, scorer pin, dataset, host."""
+    def git(*args: str) -> str:
+        proc = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+        return proc.stdout if proc.returncode == 0 else ""
+
+    packages = {}
+    for name in ("mini-swe-agent", "litellm"):
+        try:
+            packages[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            packages[name] = None
+    uncommitted = git("diff", "HEAD")  # only its hash is kept, never its text
+    return {
+        "harness_commit": git("rev-parse", "HEAD").strip() or None,
+        "harness_branch": git("rev-parse", "--abbrev-ref", "HEAD").strip() or None,
+        "uncommitted_files": git("status", "--porcelain").splitlines(),
+        "uncommitted_diff_sha256": hashlib.sha256(uncommitted.encode()).hexdigest() if uncommitted else None,
+        "python": platform.python_version(),
+        "packages": packages,
+        "scorer": json.loads((SCORER.parent / "evaluation_config.json").read_text()).get("harness_package"),
+        "dataset_manifest_sha256": hashlib.sha256((Path(dataset_dir) / "manifest.json").read_bytes()).hexdigest(),
+        "host": socket.gethostname(),
+    }
+
+
+def image_identity(image: str, executable: str = "docker") -> dict:
+    """The exact image behind a tag; a later pull of :latest can give a different one."""
+    proc = subprocess.run([executable, "image", "inspect", "--format", "{{.Id}} {{json .RepoDigests}}", image],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        return {"image": image, "error": proc.stderr.strip()[-300:]}
+    image_id, _, digests = proc.stdout.strip().partition(" ")
+    return {"image": image, "id": image_id, "repo_digests": json.loads(digests or "null")}
+
+
+def provider_endpoint(model_name: str) -> str | None:
+    """Host the requests went to. Hosts only: keys and full URLs are never recorded."""
+    if model_name.startswith("azure_ai/"):
+        base = os.environ.get("AZURE_AI_API_BASE")
+    elif model_name.startswith("anthropic/"):
+        base = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
+    elif model_name.startswith("openai/"):
+        base = os.environ.get("OPENAI_API_BASE")
+    else:
+        return None
+    return urllib.parse.urlsplit(base).netloc or None if base else None
+
+
+def iso(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(t))
+
+
 def run_one(record: dict, condition: str, config: dict, out_dir: Path, *, interrupt_gap: int = 5,
             make_env=docker_env, make_model=None) -> dict:
-    """Run one conversation and write <instance>.traj.json and <instance>.result.json to out_dir.
+    """Run one conversation and write <instance>.traj.json, .result.json and .manifest.json to out_dir.
 
     Agent outcomes (Submitted, LimitsExceeded, ...) are results. An exception (Docker, API, ...) is
     recorded under `error`; those instances are left out of predictions and rerun next time.
+    The manifest records the setup that produced the run (versions, image digest, endpoint), never keys.
     """
     iid = record["source"]["instance_id"]
     out_dir.mkdir(parents=True, exist_ok=True)
-    result = {"instance_id": iid, "condition": condition, "model": config["model"]["model_name"],
+    started = time.time()
+    model_name = config["model"]["model_name"]
+    result = {"instance_id": iid, "condition": condition, "model": model_name,
+              "effort": (config["model"].get("model_kwargs") or {}).get("reasoning_effort"),
               "trajectory_type": record["trajectory_type"], "n_messages": len(record["messages"])}
-    env = agent = None
+    env = agent = container = None
     try:
         pieces = to_pieces(record, condition, interrupt_gap)
         env = make_env(record, config)
+        env_config = getattr(env, "config", None)
+        if getattr(env_config, "image", None):  # container environments only
+            container = image_identity(env_config.image, getattr(env_config, "executable", "docker"))
         model = make_model() if make_model else get_model(config=config["model"])
         agent = AGENTS[condition](model, env, pieces=pieces, output_path=out_dir / f"{iid}.traj.json",
                                   **config["agent"])
@@ -149,7 +291,23 @@ def run_one(record: dict, condition: str, config: dict, out_dir: Path, *, interr
             }
         if env is not None and hasattr(env, "cleanup"):
             env.cleanup()
+    manifest = {
+        "instance_id": iid,
+        "condition": condition,
+        "started": iso(started),
+        "finished": iso(time.time()),
+        "model": model_name,
+        "model_kwargs": config["model"].get("model_kwargs") or {},
+        "endpoint": provider_endpoint(model_name),
+        "deployment_type": os.environ.get("FOUNDRY_DEPLOYMENT_TYPE") if model_name.startswith("azure_ai/") else None,
+        "interrupt_gap": interrupt_gap,
+        "step_limit": config["agent"].get("step_limit"),
+        "cost_limit": config["agent"].get("cost_limit"),
+        "container": container,
+        **process_manifest(),
+    }
     (out_dir / f"{iid}.result.json").write_text(json.dumps(result, indent=2))
+    (out_dir / f"{iid}.manifest.json").write_text(json.dumps(manifest, indent=2))
     return result
 
 
@@ -193,7 +351,11 @@ def main() -> None:
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--instances", nargs="+", help="Instance IDs from the dataset")
     selection.add_argument("--all", action="store_true", help="All conversations in the dataset")
-    parser.add_argument("--model", help="litellm model name (default: the config's, Sonnet 4.5)")
+    parser.add_argument("--model", help="litellm model name (default: the config's, Claude Sonnet 5.5)")
+    parser.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"],
+                        help="Reasoning effort (default: the config's, medium)")
+    parser.add_argument("--interleaved-thinking", action="store_true",
+                        help="Send the interleaved-thinking beta header (thinking between tool calls on Haiku 4.5)")
     parser.add_argument("--interrupt-gap", type=int, default=5, help="Steps between interrupt releases")
     parser.add_argument("--step-limit", type=int, help="Override the config's step limit (250)")
     parser.add_argument("--cost-limit", type=float, help="Override the config's per-task USD limit (3)")
@@ -214,8 +376,12 @@ def main() -> None:
         dry_run(records, args.condition, args.interrupt_gap)
         return
 
-    config = load_config(model_name=args.model, step_limit=args.step_limit, cost_limit=args.cost_limit)
-    model_label = config["model"]["model_name"]
+    config = load_config(model_name=args.model, step_limit=args.step_limit, cost_limit=args.cost_limit,
+                         effort=args.effort, interleaved_thinking=args.interleaved_thinking)
+    model_label = run_label(config)
+    load_keys()
+    if missing := missing_keys(config["model"]["model_name"]):
+        parser.error(f"missing {', '.join(missing)}: set them in {KEYS_FILE}")
     out_dir = args.output / re.sub(r"[^A-Za-z0-9._-]+", "_", model_label) / args.condition
     todo = [r for r in records if args.redo or not finished(out_dir, r["source"]["instance_id"])]
     print(f"{args.condition} | {model_label} | {len(todo)} to run, {len(records) - len(todo)} already done "

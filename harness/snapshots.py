@@ -12,8 +12,12 @@ SNAPSHOT_COMMAND = (
     'idx="$(git rev-parse --git-dir)/harness_snapshot_index" && rm -f "$idx" '
     '&& GIT_INDEX_FILE="$idx" git read-tree {base} '
     '&& GIT_INDEX_FILE="$idx" git add -A '
-    '&& GIT_INDEX_FILE="$idx" git diff --cached --no-color {base}'
+    '&& GIT_INDEX_FILE="$idx" git diff --cached --no-color {binary} {base}'
 )
+MAX_SNAPSHOT_CHARS = 5_000_000
+"""Binary file contents are kept (`git diff --binary`, so `git apply` can rebuild the exact working tree). A step
+whose diff exceeds this is retaken without them (binary_omitted=True): every snapshot holds the full diff, so one
+large binary file would otherwise be copied into each later snapshot of the run."""
 
 
 def diffstat(diff: str) -> dict:
@@ -36,15 +40,23 @@ class Snapshotter:
         out = env.execute({"command": "git rev-parse HEAD"})
         self.base_sha = out["output"].strip() if out["returncode"] == 0 else EMPTY_TREE
 
+    def _diff(self, binary: bool) -> dict:
+        command = SNAPSHOT_COMMAND.replace("{base}", self.base_sha).replace("{binary}", "--binary" if binary else "")
+        return self.env.execute({"command": command})
+
     def take(self, step: int) -> dict:
         start = time.perf_counter()
-        out = self.env.execute({"command": SNAPSHOT_COMMAND.replace("{base}", self.base_sha)})
+        out = self._diff(binary=True)
+        binary_omitted = out["returncode"] == 0 and len(out["output"]) > MAX_SNAPSHOT_CHARS
+        if binary_omitted:
+            out = self._diff(binary=False)
         diff = out["output"] if out["returncode"] == 0 else ""
         return {
             "step": step,
             "t": time.time(),
             "seconds": round(time.perf_counter() - start, 4),
             "returncode": out["returncode"],
+            "binary_omitted": binary_omitted,
             "diffstat": diffstat(diff),
             "diff": diff,
         }

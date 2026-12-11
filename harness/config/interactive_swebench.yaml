@@ -185,7 +185,11 @@ model:
     If you have completed your assignment, please consult the first message about how to
     submit your solution.
     {%- endif %}
-  model_name: "anthropic/claude-sonnet-4-5-20250929"
+  # Claude Sonnet 5.5: no temperature or forced tool_choice (both rejected). litellm turns reasoning_effort into
+  # output_config.effort plus adaptive thinking with summarized display (checked with litellm 1.106.2).
+  # Runs at another effort go to their own folder (harness.swebench.run_label).
+  model_name: "anthropic/claude-sonnet-5-5"
   model_kwargs:
+    reasoning_effort: medium
     drop_params: true
     parallel_tool_calls: true

@@ -3,3 +3,7 @@ __pycache__/
 .pytest_cache/
 runs/
 mini-swe-agent/
+.env
+.venv-eval/
+
+slurm/
