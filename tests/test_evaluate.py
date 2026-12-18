@@ -165,6 +165,21 @@ def test_snapshot_metrics_track_obsolete_work_and_churn(three_conditions):
     assert by(updates, condition="upfront") == []
 
 
+def test_invalid_snapshots_leave_code_metrics_unknown_but_keep_the_outcome_and_updates(three_conditions):
+    path = three_conditions / "runs" / MODEL / "wait" / f"{THREE}.traj.json"
+    traj = json.loads(path.read_text())
+    traj["harness"] |= {"snapshots": [], "snapshots_invalid": "diffed against the empty tree"}
+    path.write_text(json.dumps(traj))
+    runs, updates = evaluate.collect(evaluate.discover([three_conditions / "runs"]), RECORDS, SOURCES)
+
+    wait = by(runs, condition="wait")[0]
+    assert not wait["error"] and wait["resolved"] is True and wait["updates_delivered"] == 2
+    assert [wait[k] for k in ("final_lines", "edit_volume", "churn_ratio", "abandoned_lines")] == [None] * 4
+    u1, u2 = by(updates, condition="wait")
+    assert (u1["piece_id"], u1["step"], u1["steps_to_next_submit"]) == ("U1", 2, 2)
+    assert (u1["lines_at_update"], u1["obsolete_fraction"], u1["steps_to_first_change"]) == (None, None, None)
+
+
 # Report: Parts 1-3
 
 

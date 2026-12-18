@@ -4,8 +4,11 @@ No Docker or API key: the environment is a local git repo and the model is scrip
 """
 
 import json
+import shutil
 import subprocess
 import sys
+import threading
+import uuid
 
 import pytest
 
@@ -172,6 +175,43 @@ def test_foundry_openai_endpoint_needs_its_base_and_records_only_the_host(monkey
     assert swebench.provider_endpoint("openai/DeepSeek-V4.1-Flash-1017") == "example.services.ai.azure.com"
 
 
+def test_vllm_models_switch_thinking_instead_of_effort(monkeypatch):
+    """Qwen on vLLM: thinking on/off through the chat template, no effort level, no price, and its own endpoint."""
+    config = swebench.load_config(model_name="hosted_vllm/Qwen3.5-9B")
+    kwargs = config["model"]["model_kwargs"]
+    assert "reasoning_effort" not in kwargs  # the config's medium would mislabel the run
+    assert kwargs["extra_body"] == {"chat_template_kwargs": {"enable_thinking": True}}
+    assert config["model"]["cost_tracking"] == "ignore_errors"
+    assert swebench.run_label(config) == "hosted_vllm/Qwen3.5-9B_thinking-on"
+    off = swebench.load_config(model_name="hosted_vllm/Qwen3.5-9B", thinking=False)
+    assert swebench.run_label(off) == "hosted_vllm/Qwen3.5-9B_thinking-off"
+    with pytest.raises(ValueError):
+        swebench.load_config(model_name="hosted_vllm/Qwen3.5-9B", effort="low")
+    with pytest.raises(ValueError):
+        swebench.load_config(model_name="openai/DeepSeek-V4.1-Flash-1017", thinking=True)
+    monkeypatch.delenv("HOSTED_VLLM_API_BASE", raising=False)
+    assert swebench.missing_keys("hosted_vllm/Qwen3.5-9B") == ["HOSTED_VLLM_API_BASE"]
+    monkeypatch.setenv("HOSTED_VLLM_API_BASE", "http://tron02.example:8000/v1")
+    assert swebench.missing_keys("hosted_vllm/Qwen3.5-9B") == []
+    assert swebench.provider_endpoint("hosted_vllm/Qwen3.5-9B") == "tron02.example:8000"
+
+
+def test_outgrowing_the_context_is_a_model_limit_not_an_error(tmp_path):
+    """Like the step limit: scored (empty patch) and not rerun as an infrastructure error."""
+    import litellm
+
+    class Overflowing(type(toy.scripted_model([("t", "echo hi")]))):
+        def query(self, *args, **kwargs):
+            raise litellm.exceptions.ContextWindowExceededError(message="too long", model="m", llm_provider="hosted_vllm")
+
+    repo = toy.make_repo(tmp_path / "repo")
+    result = swebench.run_one(RECORDS[THREE], "wait", swebench.load_config(cost_limit=0), tmp_path / "out",
+                              make_env=lambda record, cfg: LocalEnvironment(cwd=str(repo)),
+                              make_model=lambda: Overflowing(outputs=[], cost_per_call=0.0))
+    assert result["exit_status"] == "ContextWindowExceeded" and "error" not in result
+    assert swebench.finished(tmp_path / "out", THREE)
+
+
 def test_foundry_deepseek_has_a_price_for_cost_tracking():
     import litellm
     config = swebench.load_config(model_name="openai/DeepSeek-V4.1-Flash-1017", effort="low")
@@ -247,3 +287,118 @@ def test_foundry_endpoint_is_recorded_as_host_only(monkeypatch):
     assert swebench.provider_endpoint("azure_ai/claude-sonnet-5-5") == "my-resource.services.ai.azure.com"
     monkeypatch.delenv("AZURE_AI_API_BASE")
     assert swebench.provider_endpoint("azure_ai/claude-sonnet-5-5") is None
+
+
+def test_every_condition_has_a_scorer_condition_and_the_interrupt_variants_get_release_rules():
+    from harness.agents import CONDITIONS
+    from harness.pieces import RELEASED
+    assert set(swebench.SCORER_CONDITION) == set(CONDITIONS)
+    record = next(iter(swebench.load_records().values()))
+    for condition in RELEASED:
+        pieces = swebench.to_pieces(record, condition, 2)
+        assert [p.release.plus_steps for p in pieces.pieces[1:]] == [2 * k for k in range(len(pieces.pieces) - 1)]
+
+
+# Fork pair
+
+
+class LocalFork:
+    """Stands in for ContainerFork: saving copies the repo; each arm starts in its own copy of the saved one."""
+
+    def __init__(self, root, fail_first_start=False):
+        self.root, self.fail, self.lock, self.dropped = root, fail_first_start, threading.Lock(), []
+
+    def save(self, env, name):
+        saved = self.root / f"saved-{uuid.uuid4().hex[:6]}"
+        shutil.copytree(env.config.cwd, saved)
+        return str(saved)
+
+    def identity(self, image):
+        return {"image": image}
+
+    def start(self, image, record):
+        with self.lock:
+            fail, self.fail = self.fail, False
+        if fail:
+            raise RuntimeError("container did not start")
+        arm = self.root / f"arm-{uuid.uuid4().hex[:6]}"
+        shutil.copytree(image, arm)
+        return LocalEnvironment(cwd=str(arm))
+
+    def drop(self, image):
+        self.dropped.append(image)
+
+
+PAIR = {
+    "fork": [("Look.", "cat calc.py"), ("Edit.", edit(1))],  # U1 comes due after the first edit (step 2)
+    "fork_interrupt": [("U1.", edit(2)), ("Edit.", edit(3)), ("Submit.", SUBMIT)],  # U2 due 2 steps after the edit
+    "fork_wait": [("Submit.", SUBMIT), ("U1.", edit(2)), ("Submit.", SUBMIT), ("U2.", edit(3)), ("Submit.", SUBMIT)],
+}
+
+
+def run_pair(tmp_path, scripts, forker=None):
+    repo = toy.make_repo(tmp_path / "repo")
+    forker = forker or LocalFork(tmp_path)
+    results = swebench.run_fork(RECORDS[THREE], swebench.load_config(cost_limit=0), tmp_path / "out",
+                                make_env=lambda record, cfg: LocalEnvironment(cwd=str(repo)),
+                                make_model=lambda role: toy.scripted_model(scripts[role]), forker=forker,
+                                interrupt_gap=2)
+    return results, forker
+
+
+def arm_trajectory(tmp_path, arm) -> dict:
+    return json.loads((tmp_path / "out" / arm / f"{THREE}.traj.json").read_text())
+
+
+def test_fork_pair_runs_both_arms_from_one_saved_start(tmp_path):
+    from harness import batch, evaluate
+    results, forker = run_pair(tmp_path, PAIR)
+    interrupt, wait = results["fork_interrupt"], results["fork_wait"]
+    assert "error" not in interrupt and "error" not in wait
+    assert interrupt["exit_status"] == wait["exit_status"] == "Submitted"
+    assert interrupt["fork_step"] == wait["fork_step"] == 2 and interrupt["start_cost"] == 2
+    assert interrupt["delivered"] == wait["delivered"] == ["U0", "U1", "U2"]
+    assert "+x = 3" in interrupt["model_patch"] and "+x = 3" in wait["model_patch"]
+    # $1 per scripted call: each arm's cost includes the shared start; the budget counts the start once
+    assert (interrupt["cost"], wait["cost"]) == (5, 7) and (interrupt["billed"], wait["billed"]) == (5, 5)
+    assert batch.spent(tmp_path / "out") == 10
+    triggers = {arm: [(d["trigger"], d["step"]) for d in arm_trajectory(tmp_path, arm)["harness"]["deliveries"]]
+                for arm in ("fork_interrupt", "fork_wait")}
+    assert triggers == {"fork_interrupt": [("opening", 0), ("after_first_edit+0", 2), ("after_first_edit+2", 4)],
+                        "fork_wait": [("opening", 0), ("on_submit", 3), ("on_submit", 5)]}
+    shared = arm_trajectory(tmp_path, "fork_interrupt")["messages"][:6]
+    assert [m.get("content") for m in arm_trajectory(tmp_path, "fork_wait")["messages"][:6]] == \
+           [m.get("content") for m in shared]
+    assert (tmp_path / "out" / "fork" / f"{THREE}.traj.json").exists() and len(forker.dropped) == 1
+    for arm in ("fork_interrupt", "fork_wait"):
+        assert swebench.write_predictions(tmp_path / "out" / arm, "m")[1] == [THREE]
+        manifest = json.loads((tmp_path / "out" / arm / f"{THREE}.manifest.json").read_text())
+        assert manifest["condition"] == arm and manifest["fork"]["step"] == 2
+    assert [(s["model"], s["condition"]) for s in evaluate.discover([tmp_path])] == [("out", "fork_interrupt"),
+                                                                                      ("out", "fork_wait")]
+
+
+def test_a_run_that_never_reaches_the_split_counts_for_both_arms(tmp_path):
+    no_edits = {"fork": [("Submit.", toy.SUBMIT)] * 3}  # no file changes; U1 and U2 come with submits, as in either
+    results, forker = run_pair(tmp_path, no_edits)
+    for arm, early in (("fork_interrupt", True), ("fork_wait", False)):
+        result = results[arm]
+        assert "error" not in result and result["exit_status"] == "Submitted" and result["fork_step"] is None
+        assert result["delivered"] == ["U0", "U1", "U2"] and result["cost"] == 3
+        harness = arm_trajectory(tmp_path, arm)["harness"]
+        assert harness["condition"] == arm and harness["fork"] == {"step": None, "reason": "Submitted"}
+        assert [d["early_submit"] for d in harness["deliveries"][1:]] == [early, early]
+    assert (results["fork_interrupt"]["billed"], results["fork_wait"]["billed"]) == (3, 0)
+    assert forker.dropped == []
+
+
+def test_an_arm_error_fails_the_pair_so_both_rerun_together(tmp_path):
+    from harness import batch
+    results, forker = run_pair(tmp_path, PAIR, LocalFork(tmp_path, fail_first_start=True))
+    assert all("error" in r for r in results.values())
+    assert sorted("paired arm" in r["error"] for r in results.values()) == [False, True]
+    assert [swebench.finished(tmp_path / "out" / arm, THREE) for arm in ("fork_interrupt", "fork_wait")] == [False,
+                                                                                                           False]
+    ran = next(arm for arm, r in results.items() if "paired arm" in r["error"])
+    assert batch.spent(tmp_path / "out") == 2 + len(PAIR[ran])  # the start once, plus the arm that ran
+    assert len(forker.dropped) == 1

@@ -66,6 +66,29 @@ SCRIPTS = {
         ("Check.", CHECK_BOTH),
         ("Submit.", SUBMIT),
     ],
+    "cancel": [
+        ("Look first.", "cat calc.py"),
+        ("Fix the bug.", FIX_BUG),
+        ("Check.", CHECK_BUG),  # p1 arrives during this call (after step 2's first edit): this command is not run
+        ("New requirement: add c.", FIX_BOTH),
+        ("Check.", CHECK_BOTH),
+        ("Submit.", SUBMIT),
+    ],
+    "truncate": [
+        ("Look first.", "cat calc.py"),
+        ("Fix the bug.", FIX_BUG),
+        ("Check.", CHECK_BUG),  # cut off by p1 (after step 2's first edit): only text before the cut stays
+        ("New requirement: add c.", FIX_BOTH),
+        ("Check.", CHECK_BOTH),
+        ("Submit.", SUBMIT),
+    ],
+    "live": [  # with a tiny step length, p1 comes due before step 3 starts: lands like interrupt
+        ("Look first.", "cat calc.py"),
+        ("Fix the bug.", FIX_BUG),
+        ("New requirement: add c.", FIX_BOTH),
+        ("Check.", CHECK_BOTH),
+        ("Submit.", SUBMIT),
+    ],
     "wait": [
         ("Look first.", "cat calc.py"),
         ("Fix the bug.", FIX_BUG),

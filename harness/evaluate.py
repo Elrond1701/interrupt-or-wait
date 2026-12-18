@@ -46,7 +46,8 @@ from collections import Counter
 from itertools import combinations
 from pathlib import Path
 
-from harness.agents import AGENTS
+from harness.agents import CONDITIONS
+from harness.pieces import RELEASED
 from harness.swebench import DATASET_DIR, OUTPUT, ROOT, SCORER, SCORER_CONDITION, load_records
 
 SCORED = ("resolved", "test_failed", "empty_patch", "patch_failed")
@@ -105,7 +106,7 @@ def discover(roots: list[Path], overrides: dict[str, Path] | None = None) -> lis
     run_sets = []
     for root in roots:
         for model_dir in sorted(p for p in Path(root).iterdir() if p.is_dir()):
-            for condition in AGENTS:
+            for condition in CONDITIONS:
                 run_dir = model_dir / condition
                 if run_dir.is_dir():
                     override = overrides.get(f"{model_dir.name}/{condition}")
@@ -207,7 +208,19 @@ def outcome(task: dict | None, record: dict, source: dict) -> dict:
 
 
 def snapshot_metrics(harness: dict, patch_files: list[str]) -> dict:
-    """Part 2 code metrics from the per-step snapshots. Each update gets its own row."""
+    """Part 2 code metrics from the per-step snapshots. Each update gets its own row.
+
+    A run whose snapshots were dropped as invalid (`snapshots_invalid`, e.g. diffed against the empty tree) keeps its
+    updates, with every code metric unknown (None) rather than zero."""
+    if harness.get("snapshots_invalid"):
+        submit_steps = [r["step"] for r in harness.get("rounds") or []]
+        updates = [{"piece_id": d["piece_id"], "trigger": d["trigger"], "step": d["step"],
+                    "early_submit": d["early_submit"], "lines_at_update": None, "obsolete_lines": None,
+                    "obsolete_fraction": None, "steps_to_first_change": None,
+                    "steps_to_next_submit": next((s - d["step"] for s in submit_steps if s > d["step"]), None)}
+                   for d in harness.get("deliveries") or [] if d["status"] == "delivered" and d["trigger"] != "opening"]
+        return {"final_lines": None, "edit_volume": None, "churn_ratio": None, "abandoned_lines": None,
+                "lines_at_first_update": None, "updates": updates}
     snaps = harness.get("snapshots") or []
     parsed = [parse_diff(s["diff"]) for s in snaps]
     scope = set(patch_files) | {path for files in parsed for path, info in files.items() if not info["new"]}
@@ -251,7 +264,9 @@ def token_usage(messages: list[dict]) -> tuple[int | None, int | None]:
     prompt = completion = 0
     found = False
     for message in messages:
-        response = (message.get("extra") or {}).get("response")
+        extra = message.get("extra") or {}
+        # a truncated call's answer is kept beside the conversation, under cut_answer
+        response = extra.get("response") or (extra.get("cut_answer") or {}).get("response")
         usage = response.get("usage") if isinstance(response, dict) else None
         if isinstance(usage, dict):
             found = True
@@ -271,7 +286,9 @@ def run_row(base: dict, result: dict, traj: dict, task: dict | None, record: dic
     prompt_tokens, completion_tokens = token_usage(traj.get("messages") or [])
     agent_seconds = None
     if snaps and deliveries:
-        agent_seconds = round(snaps[-1]["t"] - deliveries[0]["t"] - harness.get("snapshot_seconds", 0), 1)
+        fork = harness.get("fork") or {}
+        paused = fork["resumed_t"] - fork["t"] if fork.get("resumed_t") else 0  # saving and restarting the container
+        agent_seconds = round(snaps[-1]["t"] - deliveries[0]["t"] - harness.get("snapshot_seconds", 0) - paused, 1)
     row = {
         **base,
         **outcome(task, record, source),
@@ -388,7 +405,7 @@ def part2_behavior(rows: list[dict], updates_by_run: dict[tuple, list[dict]]) ->
         "missed_gold_file_rate": rate([bool(r["missed_gold_files"]) if r["patch_files"] else None for r in ok]),
         "updates": len(updates),
         "undelivered": sum(r["updates_undelivered"] or 0 for r in ok),
-        "early_submit_rate": rate([u["early_submit"] for u in updates if u["condition"] == "interrupt"]),
+        "early_submit_rate": rate([u["early_submit"] for u in updates if u["condition"] in RELEASED]),
         "lines_at_update": mean([u["lines_at_update"] for u in updates]),
         "obsolete_fraction": mean([u["obsolete_fraction"] for u in updates]),
         "steps_to_first_change": mean([u["steps_to_first_change"] for u in updates]),
@@ -437,7 +454,7 @@ def condition_pairs(rows: list[dict]):
     by_condition: dict[str, dict[str, dict]] = {}
     for row in ok_rows(rows):
         by_condition.setdefault(row["condition"], {})[row["instance_id"]] = row
-    for a, b in combinations([c for c in AGENTS if c in by_condition], 2):
+    for a, b in combinations([c for c in CONDITIONS if c in by_condition], 2):
         yield a, b, by_condition[a], by_condition[b], sorted(by_condition[a].keys() & by_condition[b].keys())
 
 

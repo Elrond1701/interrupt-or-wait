@@ -41,6 +41,27 @@ def test_spent_counts_every_run_including_errors(tmp_path):
     assert round(batch.spent(tmp_path), 4) == 0.08
 
 
+def test_spent_counts_a_fork_pairs_shared_start_once(tmp_path):
+    for condition, cost, billed in (("fork_interrupt", 0.05, 0.05), ("fork_wait", 0.07, 0.05)):  # start cost 0.02
+        path = tmp_path / condition / f"{IID}.result.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"instance_id": IID, "cost": cost, "billed": billed}))
+    assert round(batch.spent(tmp_path), 4) == 0.10
+
+
+def test_fork_arms_run_as_one_unit_and_are_scored_separately(tmp_path):
+    assert batch.run_units(["upfront", "fork_interrupt", "fork_wait"]) == ["upfront", "fork"]
+    assert batch.run_units(["fork_wait"]) == ["fork"]
+    conditions = ("interrupt", "wait", "fork_interrupt", "fork_wait")
+    for condition in conditions:
+        result(tmp_path, condition)
+    summary(tmp_path, "fork_wait", "resolved")
+    summary(tmp_path, "fork_interrupt", "test_failed")
+    state = batch.task_state(tmp_path, IID, conditions)  # eval_fork_wait_* is not read as a wait job, and so on
+    assert {c: s["verdict"] for c, s in state.items()} == {"interrupt": None, "wait": None,
+                                                           "fork_interrupt": "test_failed", "fork_wait": "resolved"}
+
+
 def test_task_is_done_only_when_every_condition_ran_and_has_a_verdict(tmp_path):
     for condition in batch.CONDITIONS:
         result(tmp_path, condition)

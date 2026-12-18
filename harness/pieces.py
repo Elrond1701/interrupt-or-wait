@@ -7,8 +7,13 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, model_validator
 
 
+RELEASED = ("interrupt", "cancel", "truncate", "live", "fork", "fork_interrupt")
+"""Conditions that release pieces by rule: interrupt, its variants (same rules), and a fork pair's shared start (which
+stops where the rule fires) and interrupt arm."""
+
+
 class Release(BaseModel):
-    """When a piece is released in the `interrupt` condition. Ignored by `upfront` and `wait`."""
+    """When a piece is released in the interrupt conditions (RELEASED). Ignored by `upfront` and `wait`."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -61,11 +66,11 @@ class TaskPieces(BaseModel):
         return self
 
     def check_for(self, condition: str) -> None:
-        """`interrupt` needs a release rule on every piece after the first."""
-        if condition == "interrupt":
+        """The interrupt conditions need a release rule on every piece after the first."""
+        if condition in RELEASED:
             missing = [p.id for p in self.pieces[1:] if p.release is None]
             if missing:
-                raise ValueError(f"interrupt condition needs a release rule on pieces {missing}")
+                raise ValueError(f"{condition} condition needs a release rule on pieces {missing}")
 
 
 def load_pieces(path: Path | str, *, condition: str = "") -> dict[str, TaskPieces]:

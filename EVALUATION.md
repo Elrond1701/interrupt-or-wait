@@ -7,7 +7,9 @@ This page explains how we measure whether **when** a coding agent receives new o
 | | |
 |---|---|
 | **Tasks** | 152 SWE-bench Lite issues, each rewritten as a conversation of 2–3 user messages (U0 → U1 → optional U2) whose final requirements match the original issue ([`swe_lite_dialogues/`](swe_lite_dialogues/README.md)). Update types: cumulative 12, clarification 36, revision 18, mixed 86. |
-| **Conditions** | **Upfront**: the reconciled final task, all at once (no-interaction reference). **Interrupt**: U1 arrives right after the agent's first code edit, U2 five steps later (or earlier, if the agent submits first). **Wait**: each update arrives only after the agent submits. |
+| **Conditions** | **Upfront**: the reconciled final task, all at once (no-interaction reference). **Interrupt**: U1 arrives right after the agent's first code edit, U2 two steps later (or earlier, if the agent submits first). **Wait**: each update arrives only after the agent submits. |
+| **Interrupt variants** | Where in a step an interrupt lands. **Interrupt** delivers between steps: the command the model chose before the update has already run. Three variants use the same release rule but let the update arrive during the next model call: **cancel** (A) keeps the model's answer but does not run its commands (each gets a "not run" reply); **truncate** (B) cuts the answer at a fixed random point of its output tokens (reasoning, then text, then tool call) and keeps only the visible text before the cut; **live** (C) puts the rule on a clock (each step = the model's median step length in seconds) and really cuts the streamed call off when the update comes due, or delivers right after a running command. In B and C the update starts with "[The user interrupted your response.]". Run with `harness.batch --conditions cancel truncate live --live-step-seconds <s>`. |
+| **Fork pair** | Interrupt and wait from one shared start, so the arms differ only in when the update arrives (in the main conditions, interrupt and wait are separate runs that can diverge before any update). The agent runs once on U0 until the step where interrupt's rule fires; until then an update arrives only on a submit, as in both conditions. The harness keeps the conversation and saves the container there (`podman commit`: the repo, scratch files, anything installed). Two arms continue from that state, each in a container started from the saved one: **fork_interrupt** gets the update at once; **fork_wait** finishes the current request and gets it on its next submit. If the run ends before the rule fires, the conditions never differ and that one run counts for both arms. The arms are scored as interrupt and wait. Run with `harness.batch --conditions fork_interrupt fork_wait`. |
 | **Agent** | [mini-SWE-agent](https://github.com/SWE-agent/mini-swe-agent) with our delivery harness ([`harness/agents.py`](harness/agents.py)). The prompt wording is identical across conditions. Step limit 250, cost cap $3 per run. |
 | **Model** | Claude Sonnet 5.5 (`claude-sonnet-5-5`), reasoning effort **medium**, adaptive thinking. |
 | **Environment** | The official SWE-bench Docker image for each task, run with Podman. The harness records a code snapshot after every agent step. |
@@ -90,11 +92,14 @@ uv run python -m harness.evaluate gold         # gold-patch predictions for the 
 ## What each run records
 
 - `<task>.traj.json`: every message the model received and sent (with thinking summaries, commands and their outputs), the raw API response of each call (tokens, cost, timestamp), when each user update arrived, every submitted patch, and a code snapshot after every step (full diff including binary files, so `git apply` rebuilds the exact working tree).
-- `<task>.result.json`: outcome, steps, cost, rounds.
+- `<task>.result.json`: outcome, steps, cost, rounds. Fork arms add `fork_step` (where the arms split), `start_cost` (the shared start, included in each arm's `cost`) and `billed` (the start counted once, for the budget).
+- Fork arms: the trajectory holds the shared start's messages and snapshots followed by the arm's own, plus `harness.fork` (split step, time spent saving and restarting the container, and a check that the restored code matched). The start alone is in `fork/<task>.traj.json`.
 - `<task>.manifest.json`: harness git commit and uncommitted files, package and scorer versions, dataset fingerprint, host, model settings, endpoint host (never keys), interrupt gap, and the exact container image digest.
 - Scorer jobs (`eval_<condition>_*`): the applied patch, the test script, and the full test log for each task.
 
 A rerun does not reproduce a run (the model is not deterministic), so these files are the record.
+
+**Snapshot base.** Snapshots diff against the container's `HEAD`. Before 2026-12-13, a `git rev-parse HEAD` that timed out (overloaded Podman) silently fell back to the empty tree, so every snapshot held the whole repository and the "first edit" fired at step 1. The harness now retries and fails the run instead. Interrupt-type runs hit by this were moved to `runs/quarantine/snapshot-base-20261213/` and rerun. Upfront and wait runs do not depend on snapshots, so they keep their outcomes. Their trajectories are marked `snapshots_invalid`, and the report leaves their code metrics blank (the full original trajectory is kept beside them as `.traj.json.zst`).
 
 ## What this does not measure (yet)
 
@@ -102,6 +107,8 @@ A rerun does not reproduce a run (the model is not deterministic), so these file
 - **How the agent reacts to an update** (redirects, ignores, restarts, merges). This needs a rubric, then manual or LLM labelling.
 - **Intermediate rounds.** Only the final patch is scored. Most intermediate stages have no tests that define what "correct" means at that point.
 - **The requirement-to-test mapping** comes from reading test code; it has not been executed.
+- **Interrupting a running command.** In every interrupt variant a command that is already running finishes first.
+- **Exact cost of a cut.** Truncate bills the whole call (a real cut would stop earlier); live estimates a cut call's cost from the prompt and the output it saw (hidden reasoning and caching are not counted).
 
 ## Plan
 

@@ -2,10 +2,12 @@
 
     uv run python -m harness.batch --model azure_ai/claude-sonnet-5-5 --interrupt-gap 2 --budget 100
     uv run python -m harness.batch --model azure_ai/claude-sonnet-5-5 --instances django__django-11742   # a subset
+    uv run python -m harness.batch --model azure_ai/claude-haiku-5-5 --conditions fork_interrupt fork_wait --budget 20
 
 Per task: pull its image once, run the three conditions in parallel (harness.swebench), score each condition on that
 same image with the official scorer (it keeps images that existed before it started), then delete the image.
 A task is done once all three conditions have a result and a verdict, so running the command again resumes.
+The fork arms (fork_interrupt, fork_wait) always run together, as one `harness.swebench --condition fork` run.
 
 Spending: before starting each task, the cost of every run so far is added up; once it reaches --budget no new task
 starts (tasks already running finish, and each run is still capped by the config's per-run cost limit).
@@ -32,8 +34,10 @@ from pathlib import Path
 from minisweagent.run.benchmarks.swebench import get_swebench_docker_image_name
 
 from harness import evaluate, swebench
+from harness.agents import CONDITIONS as ALL_CONDITIONS, FORK_ARMS
 
 CONDITIONS = ("upfront", "interrupt", "wait")
+"""Run by default. --conditions adds or picks others (e.g. the interrupt variants cancel and live)."""
 EVAL_PYTHON = swebench.ROOT / ".venv-eval/bin/python"
 SCORER_PYTHON = Path(os.environ.get("IOW_SCORER_PYTHON") or EVAL_PYTHON)
 """Interpreter the scorer's jobs run under (recorded in each job.json). On Slurm compute nodes: slurm/scorer_python."""
@@ -45,20 +49,30 @@ def run_folder(output: Path, config: dict) -> Path:
 
 
 def spent(folder: Path) -> float:
-    """Cost of every run so far, from the result files (errored runs included: they were billed too)."""
-    return sum(json.loads(p.read_text()).get("cost") or 0 for p in Path(folder).glob("*/*.result.json"))
+    """Cost of every run so far, from the result files (errored runs included: they were billed too). A fork arm's
+    `billed` counts the arms' shared start once."""
+    total = 0.0
+    for path in Path(folder).glob("*/*.result.json"):
+        result = json.loads(path.read_text())
+        total += result.get("billed", result.get("cost")) or 0
+    return total
 
 
-def task_state(folder: Path, iid: str) -> dict[str, dict]:
+def task_state(folder: Path, iid: str, conditions=CONDITIONS) -> dict[str, dict]:
     """Per condition: ran (a result without an infrastructure error) and verdict (from any scorer job)."""
     state = {}
-    for condition in CONDITIONS:
+    for condition in conditions:
         path = Path(folder) / condition / f"{iid}.result.json"
         ran = path.exists() and "error" not in json.loads(path.read_text())
         tasks = evaluate.load_summaries(evaluate.summaries_for(Path(folder), condition), condition)
         status = (tasks.get(iid) or {}).get("status")
         state[condition] = {"ran": ran, "verdict": status if status in evaluate.SCORED else None}
     return state
+
+
+def run_units(conditions) -> list[str]:
+    """What to launch for these conditions: each on its own, except the fork arms, which always run together."""
+    return list(dict.fromkeys(swebench.FORK if c in FORK_ARMS else c for c in conditions))
 
 
 def is_done(state: dict[str, dict]) -> bool:
@@ -112,6 +126,7 @@ def exec_output_is_clean(executable: str, image: str) -> tuple[bool, str]:
 class Batch:
     def __init__(self, args, config: dict):
         self.args, self.config = args, config
+        self.conditions = tuple(args.conditions)
         self.folder = run_folder(args.output, config)
         self.label = swebench.run_label(config)
         self.executable = config["environment"]["executable"]
@@ -160,6 +175,10 @@ class Batch:
             cmd += ["--effort", self.args.effort]
         if self.args.interleaved_thinking:
             cmd += ["--interleaved-thinking"]
+        if self.args.thinking:
+            cmd += ["--thinking", self.args.thinking]
+        if condition == "live":
+            cmd += ["--live-step-seconds", str(self.args.live_step_seconds)]
         with (self.logs / f"{iid}.{condition}.log").open("w") as out:
             subprocess.run(cmd, cwd=swebench.ROOT, stdout=out, stderr=subprocess.STDOUT)
 
@@ -181,24 +200,24 @@ class Batch:
 
     def process(self, iid: str) -> None:
         before = spent(self.folder)
-        state = task_state(self.folder, iid)
+        state = task_state(self.folder, iid, self.conditions)
         image = get_swebench_docker_image_name({"instance_id": iid})
         try:
             swebench.pull_image(image, self.executable)
         except Exception as e:  # each run retries the pull and records its own error
             self.log(f"{iid} | pull failed: {str(e)[-200:]}")
-        to_run = [c for c in CONDITIONS if not state[c]["ran"]]
+        to_run = [c for c in self.conditions if not state[c]["ran"]]
         if to_run and not self.setup_ok(image):
             subprocess.run([self.executable, "rmi", "-f", image], capture_output=True)
             return
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            list(pool.map(lambda c: self.run_condition(iid, c), to_run))
-        state = task_state(self.folder, iid)
-        to_score = [c for c in CONDITIONS if state[c]["ran"] and not state[c]["verdict"]]
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=len(self.conditions)) as pool:
+            list(pool.map(lambda c: self.run_condition(iid, c), run_units(to_run)))
+        state = task_state(self.folder, iid, self.conditions)
+        to_score = [c for c in self.conditions if state[c]["ran"] and not state[c]["verdict"]]
+        with ThreadPoolExecutor(max_workers=len(self.conditions)) as pool:
             list(pool.map(lambda c: self.score(iid, c), to_score))
         subprocess.run([self.executable, "rmi", "-f", image], capture_output=True)
-        state = task_state(self.folder, iid)
+        state = task_state(self.folder, iid, self.conditions)
         total = spent(self.folder)
         statuses = " ".join(f"{c}={s['verdict'] or ('unscored' if s['ran'] else 'error')}" for c, s in state.items())
         with self.count_lock:
@@ -210,12 +229,14 @@ class Batch:
 
     def run(self, ids: list[str]) -> None:
         self.n_tasks = len(ids)
-        todo = [i for i in ids if not is_done(task_state(self.folder, i))]
+        todo = [i for i in ids if not is_done(task_state(self.folder, i, self.conditions))]
         self.done = self.n_tasks - len(todo)
-        self.log(f"START {self.label} | gap {self.args.interrupt_gap} | budget ${self.args.budget:.0f} | "
+        self.log(f"START {self.label} | {' '.join(self.conditions)} | gap {self.args.interrupt_gap}"
+                 + (f" | live step {self.args.live_step_seconds}s" if "live" in self.conditions else "")
+                 + f" | budget ${self.args.budget:.0f} | "
                  f"{len(todo)} to do, {self.done} already done | spent so far ${spent(self.folder):.2f}")
         skipped = run_queue(todo, self.process, lambda: self.stop or self.budget_reached(), self.args.task_workers)
-        for condition in CONDITIONS:  # one consistent predictions.jsonl per condition, after parallel writers
+        for condition in self.conditions:  # one consistent predictions.jsonl per condition, after parallel writers
             if (self.folder / condition).is_dir():
                 swebench.write_predictions(self.folder / condition, self.label)
         self.log(f"END | total ${spent(self.folder):.2f} | {self.done}/{self.n_tasks} done | "
@@ -230,7 +251,12 @@ def main() -> None:
     parser.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
     parser.add_argument("--interleaved-thinking", action="store_true",
                         help="Thinking between tool calls on fixed-budget Claude models such as Haiku 4.5")
+    parser.add_argument("--thinking", choices=["on", "off"], help="vLLM (Qwen) models: thinking mode (default on)")
     parser.add_argument("--interrupt-gap", type=int, default=2, help="Steps between interrupt releases (default 2)")
+    parser.add_argument("--conditions", nargs="+", choices=list(ALL_CONDITIONS), default=list(CONDITIONS),
+                        help=f"Conditions to run and score (default: {' '.join(CONDITIONS)})")
+    parser.add_argument("--live-step-seconds", type=float,
+                        help="live condition: seconds per release step (the model's typical step length)")
     parser.add_argument("--budget", type=float, required=True, help="USD: no new task starts once this is spent")
     parser.add_argument("--task-workers", type=int, default=2, help="Tasks in parallel (each runs 3 conditions)")
     parser.add_argument("--dataset", type=Path, default=swebench.DATASET_DIR)
@@ -238,7 +264,8 @@ def main() -> None:
     args = parser.parse_args()
 
     config = swebench.load_config(model_name=args.model, effort=args.effort,
-                                  interleaved_thinking=args.interleaved_thinking)
+                                  interleaved_thinking=args.interleaved_thinking,
+                                  thinking=None if args.thinking is None else args.thinking == "on")
     swebench.load_keys()
     if missing := swebench.missing_keys(config["model"]["model_name"]):
         parser.error(f"missing {', '.join(missing)}: set them in {swebench.KEYS_FILE}")
@@ -246,6 +273,10 @@ def main() -> None:
         parser.error("the scorer needs DOCKER_HOST (e.g. a `podman system service` socket); see EVALUATION.md")
     if not EVAL_PYTHON.exists():
         parser.error(f"missing scorer environment {EVAL_PYTHON}; see EVALUATION.md")
+    if len(set(args.conditions) & set(FORK_ARMS)) == 1:
+        parser.error(f"the fork arms run together: pass both {' and '.join(FORK_ARMS)}")
+    if "live" in args.conditions and not (args.live_step_seconds or 0) > 0:
+        parser.error("the live condition needs --live-step-seconds (the model's typical seconds per step)")
     records = swebench.load_records(args.dataset)
     ids = args.instances or sorted(records)
     if unknown := [i for i in ids if i not in records]:
